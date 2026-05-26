@@ -1,8 +1,6 @@
-
-
 """
 ================================================================================
-S&P 500 — TRADITIONAL PIVOT POINTS STRATEGY — 15-MIN BACKTEST ENGINE
+S&P 500 — TRADITIONAL PIVOT POINTS STRATEGY — 15-MIN BACKTEST ENGINE  v5.0
 ================================================================================
 Universe  : All S&P 500 tickers (~503) via Wikipedia live scrape
 Entry TF  : 15-minute bars (Yahoo Finance, 60-day history)
@@ -30,11 +28,17 @@ POSITION SIZING (Van K. Tharp CPR):
   risk_amount = equity × risk_pct (default 1%)
   shares      = risk_amount / stop_distance
 
+FIXES APPLIED (v5.0):
+  [FIX 1] RISK_REWARD corrected from 3.0 → 2.0 to match PineScript riskRewardRatio=2.0
+  [FIX 2] BounceS1 entry now includes 'and not in_trade' guard (was missing)
+  [FIX 3] Added last_trade_date lock — one trade per ticker per day max,
+          matching TradingView's pyramiding=0 + daily signal behaviour
+
 INSTALL:
     pip install yfinance pandas numpy matplotlib openpyxl requests lxml
 
 RUN:
-    python strategy_backtest.py
+    python pivot_strategy_v5.py
 
 OUTPUTS:
     output/trades_journal.xlsx       (4 sheets: Journal | Metrics | Leaderboard | Checklist)
@@ -67,7 +71,7 @@ INITIAL_EQUITY = 100_000
 BASE_RISK_PCT  = 0.01       # 1% risk per trade (Van K. Tharp CPR)
 ATR_PERIOD     = 14         # matches PineScript atrLength = 14
 STOP_ATR_MULT  = 1.0        # matches PineScript stopAtrMult = 1.0
-RISK_REWARD    = 3.0        # matches PineScript riskRewardRatio = 2.0
+RISK_REWARD    = 2.0        # ✅ FIX 1: was 3.0 — corrected to match PineScript riskRewardRatio = 2.0
 MAX_WORKERS    = 12         # parallel threads for data fetching
 
 today   = datetime.now()
@@ -172,16 +176,17 @@ def run_ticker_pivot(sym, daily_df, fifteen_df,
       shares = (equity × risk_pct) / stop_distance
     """
     pivots = compute_daily_pivots(daily_df)
-    eq = equity0
+    eq       = equity0
     eq_curve = [eq]
-    trades = []
+    trades   = []
 
-    f = fifteen_df.copy()
+    f     = fifteen_df.copy()
     f['ATR'] = calc_atr(f, ATR_PERIOD)
-    d_ts = daily_df.index.values
+    d_ts  = daily_df.index.values
 
-    in_trade = False; direction = None
-    entry_px = stop = tp_ = pos = rm = 0.0
+    in_trade  = False;  direction = None
+    entry_px  = stop = tp_ = pos = rm = 0.0
+    last_trade_date = None   # ✅ FIX 3: tracks the last day a trade was entered
 
     for i in range(2, len(f)):
         bar  = f.iloc[i]
@@ -203,6 +208,8 @@ def run_ticker_pivot(sym, daily_df, fifteen_df,
         pR1 = pivots['R1'].iat[di_]
         pS1 = pivots['S1'].iat[di_]
         if any(pd.isna(v) for v in [pP, pR1, pS1]): continue
+
+        current_date = ts.date()   # ✅ FIX 3: used in all entry guards below
 
         # ── Manage open trade ─────────────────────────────────────────────
         if in_trade:
@@ -227,8 +234,14 @@ def run_ticker_pivot(sym, daily_df, fifteen_df,
             continue
 
         # ── Entry scanning ────────────────────────────────────────────────
+        # Skip if a trade was already taken today (matches TradingView pyramiding=0 + daily reset)
+        # ✅ FIX 3: one signal per ticker per calendar day maximum
+        if current_date == last_trade_date:
+            continue
+
         # LONG: S1 Bounce
-        if lo1 <= pS1 and px > pS1:
+        # ✅ FIX 2: added 'and not in_trade' (was missing, all other signals had it)
+        if lo1 <= pS1 and px > pS1 and not in_trade:
             sl = px - atr * STOP_ATR_MULT
             tp = px + atr * STOP_ATR_MULT * RISK_REWARD
             rd = px - sl
@@ -236,6 +249,7 @@ def run_ticker_pivot(sym, daily_df, fifteen_df,
                 rm = eq * risk_pct; pos = rm / rd
                 open_t(trades, sym, 'LONG', ts, px, sl, tp, pos, rm, eq, 'BounceS1')
                 entry_px=px; stop=sl; tp_=tp; direction='LONG'; in_trade=True
+                last_trade_date = current_date   # ✅ FIX 3: lock this day
 
         # LONG: Pivot Breakout
         elif px1 < pP and px > pP and not in_trade:
@@ -246,6 +260,7 @@ def run_ticker_pivot(sym, daily_df, fifteen_df,
                 rm = eq * risk_pct; pos = rm / rd
                 open_t(trades, sym, 'LONG', ts, px, sl, tp, pos, rm, eq, 'BreakP_Long')
                 entry_px=px; stop=sl; tp_=tp; direction='LONG'; in_trade=True
+                last_trade_date = current_date   # ✅ FIX 3: lock this day
 
         # SHORT: R1 Rejection
         elif hi1 >= pR1 and px < pR1 and not in_trade:
@@ -256,6 +271,7 @@ def run_ticker_pivot(sym, daily_df, fifteen_df,
                 rm = eq * risk_pct; pos = rm / rd
                 open_t(trades, sym, 'SHORT', ts, px, sl, tp, pos, rm, eq, 'RejectR1')
                 entry_px=px; stop=sl; tp_=tp; direction='SHORT'; in_trade=True
+                last_trade_date = current_date   # ✅ FIX 3: lock this day
 
         # SHORT: Pivot Breakdown
         elif px1 > pP and px < pP and not in_trade:
@@ -266,6 +282,7 @@ def run_ticker_pivot(sym, daily_df, fifteen_df,
                 rm = eq * risk_pct; pos = rm / rd
                 open_t(trades, sym, 'SHORT', ts, px, sl, tp, pos, rm, eq, 'BreakP_Short')
                 entry_px=px; stop=sl; tp_=tp; direction='SHORT'; in_trade=True
+                last_trade_date = current_date   # ✅ FIX 3: lock this day
 
     # Force close at last bar
     if in_trade and trades:
@@ -358,7 +375,7 @@ def per_ticker_metrics(df):
 
 def print_metrics(m):
     print(f"\n{'═'*55}")
-    print(f"  S&P 500 — TRADITIONAL PIVOT POINTS — 15-MIN")
+    print(f"  S&P 500 — TRADITIONAL PIVOT POINTS — 15-MIN  v5.0")
     print(f"{'═'*55}")
     for k, v in m.items(): print(f"  {k:<24}: {v}")
     print(f"{'═'*55}\n")
@@ -371,7 +388,7 @@ def print_metrics(m):
 def plot_all(master_df, metrics, ticker_df):
     fig = plt.figure(figsize=(20, 14), facecolor='#0d1117')
     fig.suptitle(
-        'S&P 500  |  Traditional Pivot Points  |  15-Min  |  Van K. Tharp R-Framework',
+        'S&P 500  |  Traditional Pivot Points  |  15-Min  |  Van K. Tharp R-Framework  |  v5.0',
         color='white', fontsize=13, fontweight='bold', y=0.98)
 
     gs = gridspec.GridSpec(3, 3, figure=fig,
@@ -507,7 +524,7 @@ def export_excel(master_df, metrics, ticker_df):
 
     # ── Sheet 1: Master Trade Journal ──────────────────────────────────────
     ws1 = wb.active; ws1.title = "Trade Journal"
-    banner(ws1, f"S&P 500 — Traditional Pivot Points  |  15-Min  |  {len(master_df):,} Trades")
+    banner(ws1, f"S&P 500 — Traditional Pivot Points  |  15-Min  |  v5.0  |  {len(master_df):,} Trades")
     hdrs = ['#','Ticker','Type','Signal','Entry Time','Entry $','Stop $',
             'Target $','Shares','Risk $','Exit $','Exit Time','P&L $','R-Multiple','Exit Reason']
     add_headers(ws1, hdrs)
@@ -559,7 +576,7 @@ def export_excel(master_df, metrics, ticker_df):
 
     # ── Sheet 4: Strategy Checklist ───────────────────────────────────────
     ws4 = wb.create_sheet("Strategy Checklist")
-    banner(ws4, "TRADITIONAL PIVOT POINTS — Strategy Checklist", "D")
+    banner(ws4, "TRADITIONAL PIVOT POINTS — Strategy Checklist  v5.0", "D")
     ws4.sheet_view.showGridLines = False
     checklist = [
         ("PIVOT LEVEL FORMULAS (Traditional, Daily resolution)", [
@@ -591,6 +608,11 @@ def export_excel(master_df, metrics, ticker_df):
             "☐ EOD force-close: exit at last 15-min bar close if still open",
             "☐ Only one trade open per ticker at a time — no pyramiding",
         ]),
+        ("BUG FIXES v5.0", [
+            "✅ FIX 1: RISK_REWARD corrected 3.0 → 2.0 (matches PineScript riskRewardRatio=2.0)",
+            "✅ FIX 2: BounceS1 entry now includes 'and not in_trade' guard",
+            "✅ FIX 3: last_trade_date lock — max 1 trade per ticker per calendar day",
+        ]),
     ]
     row = 3
     for sec, items in checklist:
@@ -618,10 +640,11 @@ def export_excel(master_df, metrics, ticker_df):
 
 if __name__ == "__main__":
     print("=" * 65)
-    print("  S&P 500  |  TRADITIONAL PIVOT POINTS  |  15-MIN  |  v4.0")
+    print("  S&P 500  |  TRADITIONAL PIVOT POINTS  |  15-MIN  |  v5.0")
     print(f"  Risk/Trade: {BASE_RISK_PCT*100:.1f}%  |  "
           f"SL: {STOP_ATR_MULT}×ATR  |  TP: {RISK_REWARD}×ATR  |  "
           f"Equity: ${INITIAL_EQUITY:,}")
+    print("  Fixes: RR=2.0 | BounceS1 guard | 1 trade/day lock")
     print("=" * 65)
 
     # 1. Get tickers
